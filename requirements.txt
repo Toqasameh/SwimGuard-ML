@@ -1,0 +1,14 @@
+numpy
+pandas
+matplotlib
+seaborn
+opencv-python
+scikit-learn
+scikit-image
+tensorflow>=2.16
+streamlit>=1.51
+joblib
+pyyaml
+Pillow
+requests
+jupyter

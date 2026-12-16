@@ -179,211 +179,83 @@ def posture_label(aspect_ratio):
 # ----------------------------------------------------------------------
 # 4. CNN WRAPPER  (scikit-learn style API so it fits in the same for-loop)
 # ----------------------------------------------------------------------
-
 class KerasCNN:
-    """Deep Residual CNN: 4 convolutional blocks with regularization."""
+    """CNN with 3 conv blocks (2 convs + BatchNorm + MaxPooling each) -> GlobalAveragePooling -> dense.
 
-    def __init__(self, n_classes, img_size=IMG_SIZE,
-                 epochs=30, batch_size=32, seed=42):
+    Why it generalises better than a plain small CNN
+    * stronger augmentation (flip, shift, zoom, brightness, contrast) -> robust to lighting changes
+    * validation split by BLOCKS of neighbouring crops (not random frames), so early stopping
+      sees genuinely "new" video clips and stops before over-fitting
+    * learning-rate decay + weight decay + dropout
+    NOTE: expects crops in frame order (build_crops already returns them sorted by file name).
+    """
 
-        self.n_classes = n_classes
-        self.img_size = img_size
-        self.epochs = epochs
-        self.batch_size = batch_size
-        self.seed = seed
+    def __init__(self, n_classes, img_size=IMG_SIZE, epochs=40, batch_size=32, seed=42):
+        self.n_classes, self.img_size = n_classes, img_size
+        self.epochs, self.batch_size, self.seed = epochs, batch_size, seed
         self.model, self.history = None, None
+
+    @staticmethod
+    def _block(L, filters):
+        """conv -> BN -> conv -> BN -> MaxPooling -> light spatial dropout"""
+        return [
+            L.Conv2D(filters, 3, padding="same", activation="relu"), L.BatchNormalization(momentum=0.9),
+            L.Conv2D(filters, 3, padding="same", activation="relu"), L.BatchNormalization(momentum=0.9),
+            L.MaxPooling2D(),                                   # pooling layer: halves height and width
+            L.SpatialDropout2D(0.1),
+        ]
 
     def _build(self):
         from tensorflow import keras
         L = keras.layers
-
-        # ----------------------------------
-        # Residual CNN block
-        # ----------------------------------
-        def residual_block(x, filters, stride=1):
-
-            shortcut = x
-
-            # First convolution
-            x = L.Conv2D(
-                filters, 3,
-                strides=stride,
-                padding="same",
-                use_bias=False,
-                kernel_regularizer=keras.regularizers.l2(1e-4)
-            )(x)
-
-            x = L.BatchNormalization()(x)
-            x = L.Activation("relu")(x)
-
-            # Second convolution
-            x = L.Conv2D(
-                filters, 3,
-                padding="same",
-                use_bias=False,
-                kernel_regularizer=keras.regularizers.l2(1e-4)
-            )(x)
-
-            x = L.BatchNormalization()(x)
-
-            # Match shortcut dimensions when necessary
-            if stride != 1 or shortcut.shape[-1] != filters:
-
-                shortcut = L.Conv2D(
-                    filters, 1,
-                    strides=stride,
-                    padding="same",
-                    use_bias=False
-                )(shortcut)
-
-                shortcut = L.BatchNormalization()(shortcut)
-
-            # Residual connection
-            x = L.Add()([x, shortcut])
-            x = L.Activation("relu")(x)
-
-            return x
-
-        # ----------------------------------
-        # Input and preprocessing
-        # ----------------------------------
-        inputs = keras.Input(
-            shape=(self.img_size, self.img_size, 3)
-        )
-
-        x = L.Rescaling(1.0 / 255.0)(inputs)
-
-        # Data augmentation
-        x = L.RandomFlip("horizontal")(x)
-        x = L.RandomTranslation(0.05, 0.05)(x)
-        x = L.RandomZoom(0.1)(x)
-
-        # ----------------------------------
-        # Initial convolution
-        # ----------------------------------
-        x = L.Conv2D(
-            32, 3,
-            padding="same",
-            use_bias=False
-        )(x)
-
-        x = L.BatchNormalization()(x)
-        x = L.Activation("relu")(x)
-
-        # ----------------------------------
-        # Four residual blocks
-        # ----------------------------------
-
-        x = residual_block(x, 32)
-
-        x = residual_block(x, 64, stride=2)
-        x = L.Dropout(0.15)(x)
-
-        x = residual_block(x, 128, stride=2)
-        x = L.Dropout(0.20)(x)
-
-        x = residual_block(x, 256, stride=2)
-        x = L.Dropout(0.25)(x)
-
-        # ----------------------------------
-        # Classification head
-        # ----------------------------------
-        x = L.GlobalAveragePooling2D()(x)
-
-        x = L.Dense(
-            128,
-            activation="relu",
-            kernel_regularizer=keras.regularizers.l2(1e-4)
-        )(x)
-
-        x = L.BatchNormalization()(x)
-        x = L.Dropout(0.4)(x)
-
-        outputs = L.Dense(
-            self.n_classes,
-            activation="softmax"
-        )(x)
-
-        model = keras.Model(inputs, outputs)
-
-        # ----------------------------------
-        # Compile
-        # ----------------------------------
-        model.compile(
-            optimizer=keras.optimizers.Adam(learning_rate=0.0005),
-            loss="sparse_categorical_crossentropy",
-            metrics=["accuracy"]
-        )
-
+        model = keras.Sequential(
+            [L.Input((self.img_size, self.img_size, 3)),
+             # ---- augmentation (active only while training) ----
+             L.RandomFlip("horizontal"),
+             L.RandomTranslation(0.05, 0.05),
+             L.RandomZoom(0.1),
+             L.RandomBrightness(0.2, value_range=(0, 255)),
+             L.RandomContrast(0.2),
+             L.Rescaling(1 / 255.0)]                            # pixels 0-255 -> 0-1
+            + self._block(L, 32) + self._block(L, 64) + self._block(L, 128)
+            + [L.GlobalAveragePooling2D(),                      # pooling layer: one number per feature map
+               L.Dropout(0.4),
+               L.Dense(128, activation="relu", kernel_regularizer=keras.regularizers.l2(1e-4)),
+               L.Dropout(0.3),
+               L.Dense(self.n_classes, activation="softmax")])
+        model.compile(optimizer=keras.optimizers.AdamW(1e-3, weight_decay=1e-4),
+                      loss="sparse_categorical_crossentropy", metrics=["accuracy"])
         return model
 
-    # ----------------------------------
-    # Training
-    # ----------------------------------
-    def fit(self, X, y):
+    @staticmethod
+    def _block_split(n, val_frac=0.15, chunk=30, seed=42):
+        """Choose validation samples as whole chunks of neighbouring crops (like whole video clips)."""
+        rng = np.random.RandomState(seed)
+        n_chunks = int(np.ceil(n / chunk))
+        val_chunks = rng.choice(n_chunks, max(1, int(round(n_chunks * val_frac))), replace=False)
+        is_val = np.isin(np.arange(n) // chunk, val_chunks)
+        return np.where(~is_val)[0], np.where(is_val)[0]
 
+    def fit(self, X, y):
         from tensorflow import keras
         from sklearn.utils.class_weight import compute_class_weight
-
         keras.utils.set_random_seed(self.seed)
-
-        # Shuffle before validation split
-        order = np.random.RandomState(
-            self.seed
-        ).permutation(len(X))
-
-        X = X[order]
-        y = np.asarray(y)[order]
-
-        # Handle class imbalance
-        classes = np.unique(y)
-
-        weights = compute_class_weight(
-            class_weight="balanced",
-            classes=classes,
-            y=y
-        )
-
+        y = np.asarray(y)
+        tr, va = self._block_split(len(X), seed=self.seed)
+        classes = np.unique(y[tr])
+        weights = compute_class_weight("balanced", classes=classes, y=y[tr])   # handle class imbalance
         self.model = self._build()
-
-        # Early stopping
-        early_stop = keras.callbacks.EarlyStopping(
-            monitor="val_loss",
-            patience=6,
-            restore_best_weights=True,
-            verbose=1
-        )
-
-        # Reduce learning rate when validation loss plateaus
-        reduce_lr = keras.callbacks.ReduceLROnPlateau(
-            monitor="val_loss",
-            factor=0.5,
-            patience=2,
-            min_lr=1e-6,
-            verbose=1
-        )
-
+        callbacks = [
+            keras.callbacks.EarlyStopping(patience=8, restore_best_weights=True),
+            keras.callbacks.ReduceLROnPlateau(factor=0.5, patience=3, min_lr=1e-5),
+        ]
         self.history = self.model.fit(
-            X, y,
-            validation_split=0.15,
-            epochs=self.epochs,
-            batch_size=self.batch_size,
-            class_weight=dict(zip(classes, weights)),
-            callbacks=[early_stop, reduce_lr],
-            verbose=1
-        ).history
-
+            X[tr], y[tr], validation_data=(X[va], y[va]), epochs=self.epochs, batch_size=self.batch_size,
+            class_weight=dict(zip(classes, weights)), callbacks=callbacks, verbose=0).history
         return self
 
-    # ----------------------------------
-    # Prediction
-    # ----------------------------------
     def predict_proba(self, X):
-        return self.model.predict(
-            X,
-            batch_size=self.batch_size,
-            verbose=0
-        )
+        return self.model.predict(X, verbose=0)
 
     def predict(self, X):
         return self.predict_proba(X).argmax(axis=1)
